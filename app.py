@@ -7,17 +7,13 @@ import csv
 import time
 from datetime import datetime
 
-import numpy as np
-
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QSpinBox, QLineEdit, QListWidget, QListWidgetItem,
-    QFileDialog, QFrame, QSizePolicy, QApplication
+    QFileDialog, QFrame, QSizePolicy, QApplication, QCheckBox
 )
 from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
 from PyQt5.QtGui import QFont, QColor, QIcon
-
-import pyqtgraph as pg
 
 from config import AppConfig, default_config
 from monitor import CPUMonitorThread
@@ -106,6 +102,25 @@ QListWidget::item {{
 }}
 QListWidget::item:hover {{
     background-color: {BG_CARD};
+}}
+QCheckBox {{
+    color: {TEXT_SECONDARY};
+    font-size: 12px;
+    spacing: 4px;
+}}
+QCheckBox::indicator {{
+    width: 14px;
+    height: 14px;
+    border: 1px solid {BG_BORDER};
+    border-radius: 3px;
+    background-color: {BG_CARD};
+}}
+QCheckBox::indicator:checked {{
+    background-color: {COLOR_PRIMARY};
+    border-color: {COLOR_PRIMARY};
+}}
+QCheckBox::indicator:hover {{
+    border-color: {COLOR_PRIMARY};
 }}
 """
 
@@ -269,6 +284,11 @@ class _SnapshotThread(QThread):
             })
 
         procs.sort(key=lambda x: x['cpu_percent'], reverse=True)
+
+        # 显式清理进程对象引用，释放 psutil.Process 内部缓存
+        proc_snapshot.clear()
+        raw_procs.clear()
+
         self.finished_signal.emit(cpu_pct, procs[:20])
 
 
@@ -281,11 +301,6 @@ class MainWindow(QMainWindow):
         self._monitor_thread = None
         self._alert_logger = AlertLogger(self._config.log_dir)
 
-        # 数据存储（预分配 numpy 环形缓冲区，避免每秒 deque→list 转换）
-        self._max_points = self._config.max_data_points
-        self._ts_buf = np.empty(self._max_points, dtype=np.float64)
-        self._cpu_buf = np.empty(self._max_points, dtype=np.float64)
-        self._buf_count = 0  # 当前缓冲区中的有效数据点数
         self._start_time = None
         self._alert_count = 0
         self._is_running = False
@@ -293,11 +308,31 @@ class MainWindow(QMainWindow):
         self._paused_duration = 0.0  # 暂停期间累积的时长（秒）
         self._pause_start = None     # 本次暂停开始时间
         self._last_cpu_color = None  # CPU 显示颜色缓存，避免每秒重设样式
+        self._chart_enabled = False  # 曲线绘制开关，默认关闭
+
+        # chart 相关对象（延迟创建，勾选时才分配）
+        self._chart_widget = None    # pg.PlotWidget 实例
+        self._curve = None
+        self._baseline = None
+        self._fill = None
+        self._threshold_line = None
+        self._ts_buf = None          # numpy 时间戳缓冲区
+        self._cpu_buf = None         # numpy CPU 缓冲区
+        self._x_buf = None           # numpy 相对时间缓冲区
+        self._baseline_zeros = None  # numpy 基线零数组
+        self._buf_count = 0
+        self._max_points = self._config.max_data_points
+        self._chart_dirty = False
 
         # 运行时长定时器
         self._duration_timer = QTimer(self)
         self._duration_timer.setInterval(1000)
         self._duration_timer.timeout.connect(self._update_duration)
+
+        # 曲线刷新定时器（延迟启动）
+        self._chart_timer = QTimer(self)
+        self._chart_timer.setInterval(2000)
+        self._chart_timer.timeout.connect(self._refresh_chart)
 
         self._init_ui()
         self._apply_styles()
@@ -306,8 +341,8 @@ class MainWindow(QMainWindow):
     def _init_ui(self):
         """构建 UI 布局"""
         self.setWindowTitle("CPU Usage Track")
-        self.setMinimumSize(1000, 700)
-        self.resize(1000, 700)
+        self.setMinimumSize(1200, 700)
+        self.resize(1200, 700)
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -319,9 +354,12 @@ class MainWindow(QMainWindow):
         header = self._create_header()
         main_layout.addWidget(header)
 
-        # ── 区块2：实时曲线图 ──
-        self._chart = self._create_chart()
-        main_layout.addWidget(self._chart, stretch=6)
+        # ── 区块2：图表区域（占位容器，chart 延迟创建）──
+        self._chart_container = QFrame()
+        self._chart_container.setStyleSheet(f"background-color: {BG_DARK}; border-radius: 4px;")
+        self._chart_container_layout = QVBoxLayout(self._chart_container)
+        self._chart_container_layout.setContentsMargins(0, 0, 0, 0)
+        main_layout.addWidget(self._chart_container, stretch=6)
 
         # ── 区块3：告警日志列表 ──
         alert_section = self._create_alert_section()
@@ -385,7 +423,11 @@ class MainWindow(QMainWindow):
 
     # ─── 区块2：实时曲线图 ─────────────────────────────────
 
-    def _create_chart(self) -> pg.PlotWidget:
+    def _create_chart_widget(self):
+        """延迟创建 pyqtgraph 图表（仅在勾选「显示曲线」时调用）"""
+        import pyqtgraph as pg
+        import numpy as np
+
         # 配置 pyqtgraph 低开销模式
         pg.setConfigOptions(antialias=False, useOpenGL=False)
 
@@ -393,8 +435,8 @@ class MainWindow(QMainWindow):
         chart.setBackground(BG_DARK)
         chart.showGrid(x=True, y=True, alpha=0.15)
         chart.setYRange(0, 100, padding=0.02)
-        chart.setXRange(0, 60, padding=0)          # 初始 X 范围，避免无数据时出现负数
-        chart.enableAutoRange(axis='x', enable=False)  # 禁用 X 轴自动缩放，手动管理
+        chart.setXRange(0, 60, padding=0)
+        chart.enableAutoRange(axis='x', enable=False)
         chart.setMouseEnabled(x=False, y=False)
         chart.hideButtons()
 
@@ -408,14 +450,14 @@ class MainWindow(QMainWindow):
         chart.getAxis('left').setLabel('CPU %', color=TEXT_SECONDARY)
         chart.getAxis('bottom').setLabel('时间', color=TEXT_SECONDARY)
 
-        # 曲线（启用 clipToView 减少不可见数据点的渲染开销）
+        # 曲线
         pen = pg.mkPen(color=COLOR_PRIMARY, width=2)
         self._curve = chart.plot([], [], pen=pen, clipToView=True, skipFiniteCheck=True)
 
-        # 填充基线（预创建，避免每次 _on_cpu_data 新建对象导致内存泄漏）
-        self._baseline = pg.PlotDataItem([0], [0])
+        # 填充基线
+        self._baseline = pg.PlotDataItem([], [])
 
-        # 填充区域（半透明）
+        # 填充区域
         self._fill = pg.FillBetweenItem(
             self._curve,
             self._baseline,
@@ -423,7 +465,7 @@ class MainWindow(QMainWindow):
         )
         chart.addItem(self._fill)
 
-        # 阈值线（可拖动，范围 1~100）
+        # 阈值线
         self._threshold_line = pg.InfiniteLine(
             pos=self._config.threshold,
             angle=0,
@@ -438,7 +480,60 @@ class MainWindow(QMainWindow):
         self._threshold_line.sigPositionChangeFinished.connect(self._on_threshold_drag_finished)
         chart.addItem(self._threshold_line)
 
+        # 分配 numpy 缓冲区
+        self._ts_buf = np.empty(self._max_points, dtype=np.float64)
+        self._cpu_buf = np.empty(self._max_points, dtype=np.float64)
+        self._x_buf = np.empty(self._max_points, dtype=np.float64)
+        self._baseline_zeros = np.zeros(self._max_points, dtype=np.float64)
+        self._buf_count = 0
+
+        self._chart_widget = chart
         return chart
+
+    def _destroy_chart_widget(self):
+        """销毁 pyqtgraph 图表，释放所有关联内存"""
+        if self._chart_widget is None:
+            return
+
+        # 从容器中移除
+        self._chart_container_layout.removeWidget(self._chart_widget)
+
+        # 断开信号
+        if self._threshold_line is not None:
+            try:
+                self._threshold_line.sigPositionChanged.disconnect(self._on_threshold_dragging)
+            except TypeError:
+                pass
+            try:
+                self._threshold_line.sigPositionChangeFinished.disconnect(self._on_threshold_drag_finished)
+            except TypeError:
+                pass
+
+        # 清空曲线数据（释放 pyqtgraph 内部的 numpy copy）
+        if self._curve is not None:
+            self._curve.setData([], [])
+        if self._baseline is not None:
+            self._baseline.setData([], [])
+
+        # 销毁 widget（这会递归销毁所有子 item）
+        self._chart_widget.close()
+        self._chart_widget.deleteLater()
+        self._chart_widget = None
+        self._curve = None
+        self._baseline = None
+        self._fill = None
+        self._threshold_line = None
+
+        # 释放 numpy 缓冲区
+        self._ts_buf = None
+        self._cpu_buf = None
+        self._x_buf = None
+        self._baseline_zeros = None
+        self._buf_count = 0
+
+        # 强制 GC
+        import gc
+        gc.collect()
 
     # ─── 区块3：告警日志列表 ────────────────────────────────
 
@@ -480,35 +575,38 @@ class MainWindow(QMainWindow):
         layout = QHBoxLayout(panel)
         layout.setContentsMargins(16, 0, 16, 0)
 
-        # ── 按钮组 ──
+        # ── 按钮组（含 hover/pressed 交互效果）──
+        def _btn_qss(bg: str, hover: str, pressed: str) -> str:
+            return (
+                f"QPushButton {{ background-color: {bg}; color: white; border: none; }}"
+                f"QPushButton:hover {{ background-color: {hover}; }}"
+                f"QPushButton:pressed {{ background-color: {pressed}; }}"
+                f"QPushButton:disabled {{ background-color: {BG_BORDER}; color: {TEXT_DIM}; }}"
+            )
+
         self._btn_start = QPushButton("▶ 开始")
-        self._btn_start.setStyleSheet(
-            f"background-color: {COLOR_GREEN}; color: white; border: none;"
-        )
+        self._btn_start.setStyleSheet(_btn_qss(COLOR_GREEN, "#4FCF60", "#2EA043"))
+        self._btn_start.setCursor(Qt.PointingHandCursor)
         self._btn_start.clicked.connect(self._on_start)
 
         self._btn_pause = QPushButton("⏸ 中断")
-        self._btn_pause.setStyleSheet(
-            f"background-color: {COLOR_ORANGE}; color: white; border: none;"
-        )
+        self._btn_pause.setStyleSheet(_btn_qss(COLOR_ORANGE, "#E0A82E", "#B88A1A"))
+        self._btn_pause.setCursor(Qt.PointingHandCursor)
         self._btn_pause.clicked.connect(self._on_pause_resume)
 
         self._btn_save = QPushButton("💾 保存")
-        self._btn_save.setStyleSheet(
-            f"background-color: {COLOR_BLUE}; color: white; border: none;"
-        )
+        self._btn_save.setStyleSheet(_btn_qss(COLOR_BLUE, "#1A8AE5", "#006ABF"))
+        self._btn_save.setCursor(Qt.PointingHandCursor)
         self._btn_save.clicked.connect(self._on_save)
 
         self._btn_snapshot = QPushButton("📋 快照")
-        self._btn_snapshot.setStyleSheet(
-            f"background-color: #6E40C9; color: white; border: none;"
-        )
+        self._btn_snapshot.setStyleSheet(_btn_qss("#6E40C9", "#8256D9", "#5A30A8"))
+        self._btn_snapshot.setCursor(Qt.PointingHandCursor)
         self._btn_snapshot.clicked.connect(self._on_snapshot)
 
         self._btn_stop = QPushButton("⏹ 停止")
-        self._btn_stop.setStyleSheet(
-            f"background-color: {COLOR_RED}; color: white; border: none;"
-        )
+        self._btn_stop.setStyleSheet(_btn_qss(COLOR_RED, "#FF6B61", "#D63D33"))
+        self._btn_stop.setCursor(Qt.PointingHandCursor)
         self._btn_stop.clicked.connect(self._on_stop)
 
         for btn in [self._btn_start, self._btn_pause, self._btn_save, self._btn_snapshot, self._btn_stop]:
@@ -543,6 +641,13 @@ class MainWindow(QMainWindow):
         layout.addSpacing(12)
         layout.addWidget(config_label2)
         layout.addWidget(self._spin_threshold)
+        layout.addSpacing(12)
+
+        # ── 曲线开关 ──
+        self._chk_chart = QCheckBox("显示曲线（禁用，拉高内存！）")
+        self._chk_chart.setChecked(False)
+        self._chk_chart.stateChanged.connect(self._on_chart_toggle)
+        layout.addWidget(self._chk_chart)
 
         return panel
 
@@ -580,6 +685,7 @@ class MainWindow(QMainWindow):
     def _on_start(self):
         """开始监控"""
         self._buf_count = 0  # 重置缓冲区（无需清空数组，count 控制有效范围）
+        self._chart_dirty = False
         self._alert_count = 0
         self._alert_label['value'].setText("0")
         self._start_time = time.time()
@@ -600,6 +706,8 @@ class MainWindow(QMainWindow):
         self._monitor_thread.start()
 
         self._duration_timer.start()
+        if self._chart_enabled:
+            self._chart_timer.start()
         self._update_button_states()
 
     def _on_pause_resume(self):
@@ -614,17 +722,20 @@ class MainWindow(QMainWindow):
             self._monitor_thread.resume()
             self._is_paused = False
             self._duration_timer.start()
+            if self._chart_enabled:
+                self._chart_timer.start()
         else:
             # 暂停：记录暂停开始时间
             self._pause_start = time.time()
             self._monitor_thread.pause()
             self._is_paused = True
             self._duration_timer.stop()
+            self._chart_timer.stop()
         self._update_button_states()
 
     def _on_save(self):
         """保存数据为 CSV"""
-        if self._buf_count == 0:
+        if self._buf_count == 0 or self._ts_buf is None:
             return
         filepath, _ = QFileDialog.getSaveFileName(
             self, "保存监控数据", f"cpu_data_{datetime.now().strftime('%Y%m%d_%H%M%S')}.csv",
@@ -674,7 +785,9 @@ class MainWindow(QMainWindow):
         self._btn_snapshot.setEnabled(True)
         self._btn_snapshot.setText("📋 快照")
 
-        # 清理线程引用
+        # 清理线程引用（deleteLater 确保 C++ 端资源释放）
+        if self._snapshot_thread is not None:
+            self._snapshot_thread.deleteLater()
         self._snapshot_thread = None
 
     def _on_stop(self):
@@ -694,9 +807,11 @@ class MainWindow(QMainWindow):
 
         self._monitor_thread.stop()
         self._monitor_thread.wait(3000)  # 等待线程结束，最多 3 秒
+        self._monitor_thread.deleteLater()
         self._monitor_thread = None
 
         self._duration_timer.stop()
+        self._chart_timer.stop()
         self._is_running = False
         self._is_paused = False
         self._start_time = None
@@ -707,43 +822,20 @@ class MainWindow(QMainWindow):
     # ─── 数据接收 Slots ────────────────────────────────────
 
     def _on_cpu_data(self, timestamp: float, cpu_percent: float):
-        """接收 CPU 数据（主线程 slot）"""
-        # 写入环形缓冲区
-        n = self._buf_count
-        if n < self._max_points:
-            self._ts_buf[n] = timestamp
-            self._cpu_buf[n] = cpu_percent
-            self._buf_count = n + 1
-        else:
-            # 缓冲区满，左移一位丢弃最老数据
-            self._ts_buf[:-1] = self._ts_buf[1:]
-            self._cpu_buf[:-1] = self._cpu_buf[1:]
-            self._ts_buf[-1] = timestamp
-            self._cpu_buf[-1] = cpu_percent
-
-        count = self._buf_count
-
-        # 更新曲线（至少 2 个点才绘制）
-        if count > 1:
-            # numpy slice，零拷贝视图
-            ts_slice = self._ts_buf[:count]
-            cpu_slice = self._cpu_buf[:count]
-
-            # 向量化计算相对时间
-            t0 = ts_slice[0]
-            x_data = ts_slice - t0
-
-            self._curve.setData(x_data, cpu_slice)
-
-            # 更新基线的 x 坐标（零数组只在长度变化时重建）
-            if not hasattr(self, '_baseline_zeros') or len(self._baseline_zeros) != count:
-                self._baseline_zeros = np.zeros(count, dtype=np.float64)
-            self._baseline.setData(x_data, self._baseline_zeros)
-
-            # X 轴滚动窗口
-            x_max = x_data[-1]
-            x_start = max(0, x_max - 300)
-            self._chart.setXRange(x_start, x_max + 2, padding=0)
+        """接收 CPU 数据（主线程 slot）— 不显示曲线时零开销"""
+        # 只有 chart 存在且启用时才写缓冲区
+        if self._chart_enabled and self._ts_buf is not None:
+            n = self._buf_count
+            if n < self._max_points:
+                self._ts_buf[n] = timestamp
+                self._cpu_buf[n] = cpu_percent
+                self._buf_count = n + 1
+            else:
+                self._ts_buf[:-1] = self._ts_buf[1:]
+                self._cpu_buf[:-1] = self._cpu_buf[1:]
+                self._ts_buf[-1] = timestamp
+                self._cpu_buf[-1] = cpu_percent
+            self._chart_dirty = True
 
         # 更新 CPU 数值显示（仅颜色变化时重设样式）
         self._cpu_label['value'].setText(f"{cpu_percent:.2f}%")
@@ -756,6 +848,34 @@ class MainWindow(QMainWindow):
         if color != self._last_cpu_color:
             self._last_cpu_color = color
             self._cpu_label['value'].setStyleSheet(f"color: {color}; border: none;")
+
+    def _refresh_chart(self):
+        """定时刷新曲线（由 _chart_timer 驱动，每 2 秒一次）"""
+        if not self._chart_dirty or not self._chart_enabled or self._chart_widget is None:
+            return
+        self._chart_dirty = False
+
+        import numpy as np
+
+        count = self._buf_count
+        if count < 2:
+            return
+
+        ts_slice = self._ts_buf[:count]
+        cpu_slice = self._cpu_buf[:count]
+
+        # 原地计算相对时间到预分配缓冲区
+        t0 = ts_slice[0]
+        x_slice = self._x_buf[:count]
+        np.subtract(ts_slice, t0, out=x_slice)
+
+        self._curve.setData(x_slice, cpu_slice)
+        self._baseline.setData(x_slice, self._baseline_zeros[:count])
+
+        # X 轴滚动窗口
+        x_max = x_slice[-1]
+        x_start = max(0, x_max - 300)
+        self._chart_widget.setXRange(x_start, x_max + 2, padding=0)
 
     def _on_alert_item_double_clicked(self, item: QListWidgetItem):
         """双击告警/快照条目，用系统默认程序打开日志文件"""
@@ -825,9 +945,10 @@ class MainWindow(QMainWindow):
         """告警阈值变更（SpinBox 触发）"""
         self._config.threshold = self._spin_threshold.value()
 
-        # 更新阈值线位置
-        self._threshold_line.setValue(self._config.threshold)
-        self._threshold_line.label.setFormat(f'阈值 {self._config.threshold:.0f}%')
+        # 更新阈值线位置（chart 可能不存在）
+        if self._threshold_line is not None:
+            self._threshold_line.setValue(self._config.threshold)
+            self._threshold_line.label.setFormat(f'阈值 {self._config.threshold:.0f}%')
 
         # 如果正在运行，动态更新工作线程配置
         if self._monitor_thread:
@@ -839,11 +960,14 @@ class MainWindow(QMainWindow):
 
     def _on_threshold_dragging(self):
         """拖动阈值线过程中实时更新 label"""
-        value = round(self._threshold_line.value())
-        self._threshold_line.label.setFormat(f'阈值 {value:.0f}%')
+        if self._threshold_line is not None:
+            value = round(self._threshold_line.value())
+            self._threshold_line.label.setFormat(f'阈值 {value:.0f}%')
 
     def _on_threshold_drag_finished(self):
         """拖动阈值线结束，同步 SpinBox / config / 监控线程"""
+        if self._threshold_line is None:
+            return
         value = round(self._threshold_line.value())
         value = max(1, min(100, value))
 
@@ -867,8 +991,25 @@ class MainWindow(QMainWindow):
                 self._config.log_cooldown
             )
 
+    def _on_chart_toggle(self, state):
+        """曲线显示开关切换 — 勾选=创建 chart，取消=销毁 chart"""
+        self._chart_enabled = (state == Qt.Checked)
+        if self._chart_enabled:
+            # 勾选：创建 chart widget，放入容器
+            chart = self._create_chart_widget()
+            self._chart_container_layout.addWidget(chart)
+            self._chart_dirty = False
+            if self._is_running and not self._is_paused:
+                self._chart_timer.start()
+        else:
+            # 取消勾选：停止定时器，销毁 chart widget，恢复占位
+            self._chart_timer.stop()
+            self._destroy_chart_widget()
+
     def closeEvent(self, event):
         """窗口关闭时优雅停止"""
+        self._chart_timer.stop()
+
         if self._monitor_thread:
             # 先断开信号，防止线程发射信号到正在销毁的 UI
             try:
@@ -881,4 +1022,15 @@ class MainWindow(QMainWindow):
                 pass
             self._monitor_thread.stop()
             self._monitor_thread.wait(3000)
+            self._monitor_thread.deleteLater()
+            self._monitor_thread = None
+
+        # 销毁 chart（如果存在）
+        self._destroy_chart_widget()
+
+        # 清理 PDH 资源
+        if _HAS_PDH:
+            from win_pdh import cleanup_cpu_utility
+            cleanup_cpu_utility()
+
         event.accept()

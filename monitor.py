@@ -228,4 +228,10 @@ class CPUMonitorThread(QThread):
 
         # 按 CPU 占用率降序排序，取 Top N
         procs.sort(key=lambda x: x['cpu_percent'], reverse=True)
-        return total_cpu, procs[:top_n]
+        result = procs[:top_n]
+
+        # 显式清理临时数据，释放 psutil.Process 内部缓存
+        raw_procs.clear()
+        procs.clear()
+
+        return total_cpu, result
