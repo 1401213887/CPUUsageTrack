@@ -40,7 +40,7 @@ class CPUMonitorThread(QThread):
         # 采集配置（可运行时更新）
         self._interval = 1.0
         self._threshold = 90.0
-        self._log_cooldown = 30.0
+        self._log_cooldown = 10.0
 
         # 线程控制标志
         self._stop_event = threading.Event()
@@ -50,7 +50,7 @@ class CPUMonitorThread(QThread):
         # 上次告警时间（防刷）
         self._last_alert_time = 0.0
 
-    def update_config(self, interval: float, threshold: float, log_cooldown: float = 30.0):
+    def update_config(self, interval: float, threshold: float, log_cooldown: float = 10.0):
         """运行时更新配置（从主线程调用，通过信号触发安全）"""
         self._interval = max(0.1, interval)  # 最低 100ms，保证采样窗口有意义
         self._threshold = max(1.0, min(100.0, threshold))

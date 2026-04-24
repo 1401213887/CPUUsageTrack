@@ -643,6 +643,19 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._spin_threshold)
         layout.addSpacing(12)
 
+        config_label3 = QLabel("告警间隔:")
+        config_label3.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 12px;")
+        self._spin_cooldown = QSpinBox()
+        self._spin_cooldown.setRange(5, 600)
+        self._spin_cooldown.setValue(int(self._config.log_cooldown))
+        self._spin_cooldown.setSuffix(" 秒")
+        self._spin_cooldown.setToolTip("连续两次告警之间的最小间隔（秒），防止高 CPU 时疯狂刷日志")
+        self._spin_cooldown.valueChanged.connect(self._on_cooldown_changed)
+
+        layout.addWidget(config_label3)
+        layout.addWidget(self._spin_cooldown)
+        layout.addSpacing(12)
+
         # ── 曲线开关 ──
         self._chk_chart = QCheckBox("显示曲线（禁用，拉高内存！）")
         self._chk_chart.setChecked(False)
@@ -950,6 +963,17 @@ class MainWindow(QMainWindow):
             self._threshold_line.setValue(self._config.threshold)
             self._threshold_line.label.setFormat(f'阈值 {self._config.threshold:.0f}%')
 
+        # 如果正在运行，动态更新工作线程配置
+        if self._monitor_thread:
+            self._monitor_thread.update_config(
+                self._config.interval,
+                self._config.threshold,
+                self._config.log_cooldown
+            )
+
+    def _on_cooldown_changed(self):
+        """告警间隔变更（SpinBox 触发）"""
+        self._config.log_cooldown = float(self._spin_cooldown.value())
         # 如果正在运行，动态更新工作线程配置
         if self._monitor_thread:
             self._monitor_thread.update_config(

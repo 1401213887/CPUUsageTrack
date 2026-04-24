@@ -12,7 +12,7 @@ class AppConfig:
     # 数据窗口大小（最多保留多少个数据点）
     max_data_points: int = 300
     # 日志最小间隔（秒），防刷机制
-    log_cooldown: float = 30.0
+    log_cooldown: float = 10.0
     # 日志输出目录
     log_dir: str = "logs"
 
