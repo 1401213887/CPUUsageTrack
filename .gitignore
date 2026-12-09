@@ -31,3 +31,12 @@ Thumbs.db
 venv/
 .venv/
 env/
+
+# 打包配置需要入库（覆盖上面的 *.spec 忽略）
+!CPUUsageTrack.spec
+
+# 本地临时脚本（含本机代理地址 / 硬编码截图路径，不入库）
+_bench/upload_exe.py
+_bench/capture_shots.py
+_bench/capture_shots_v2.py
+_bench/driver2.py
