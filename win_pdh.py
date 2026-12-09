@@ -12,10 +12,16 @@
 import ctypes
 import ctypes.wintypes as wintypes
 import sys
+import threading
 
 # PDH 常量
 PDH_FMT_DOUBLE = 0x00000200
 PDH_MORE_DATA = 0x800007D2
+
+# 同一个 query handle 不能被两个线程交叉 PdhCollectQueryData：
+# 交叉调用会把「上次采样时间」改掉，导致 % Processor Utility 在极短窗口内计算而虚高。
+# 监控线程和手动快照线程都可能读同一个全局 query，这里统一串行化。
+_pdh_lock = threading.RLock()
 
 # 加载 pdh.dll
 try:
@@ -88,21 +94,23 @@ class PdhQuery:
         if not self._opened:
             return -1.0
 
-        status = _pdh.PdhCollectQueryData(self._query_handle)
-        if status != 0:
-            return -1.0
+        # 串行化：避免监控线程与快照线程交叉 collect 打乱采样窗口
+        with _pdh_lock:
+            status = _pdh.PdhCollectQueryData(self._query_handle)
+            if status != 0:
+                return -1.0
 
-        value = PDH_FMT_COUNTERVALUE()
-        status = _pdh.PdhGetFormattedCounterValue(
-            self._counter_handle,
-            PDH_FMT_DOUBLE,
-            None,
-            ctypes.byref(value)
-        )
-        if status != 0:
-            return -1.0
+            value = PDH_FMT_COUNTERVALUE()
+            status = _pdh.PdhGetFormattedCounterValue(
+                self._counter_handle,
+                PDH_FMT_DOUBLE,
+                None,
+                ctypes.byref(value)
+            )
+            if status != 0:
+                return -1.0
 
-        return value.doubleValue
+            return value.doubleValue
 
     def close(self):
         """关闭 PDH 查询，释放资源"""

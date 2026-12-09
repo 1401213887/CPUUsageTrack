@@ -10,7 +10,8 @@ from datetime import datetime
 from PyQt5.QtWidgets import (
     QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QLabel, QPushButton, QSpinBox, QLineEdit, QListWidget, QListWidgetItem,
-    QFileDialog, QFrame, QSizePolicy, QApplication, QCheckBox
+    QFileDialog, QFrame, QSizePolicy, QApplication, QCheckBox, QComboBox,
+    QMessageBox, QCompleter
 )
 from PyQt5.QtCore import Qt, QTimer, QThread, pyqtSignal
 from PyQt5.QtGui import QFont, QColor, QIcon
@@ -18,6 +19,10 @@ from PyQt5.QtGui import QFont, QColor, QIcon
 from config import AppConfig, default_config
 from monitor import CPUMonitorThread
 from logger import AlertLogger
+from settings_store import UserPrefs
+from fps_monitor import (FPSMonitorThread, list_running_exe_names,
+                         list_active_exe_names, presentmon_available,
+                         diagnose_no_frame)
 
 # Windows PDH 模块（可选）
 try:
@@ -89,6 +94,28 @@ QSpinBox::up-button, QSpinBox::down-button {{
 }}
 QSpinBox::up-button:hover, QSpinBox::down-button:hover {{
     background-color: {COLOR_PRIMARY};
+}}
+QComboBox {{
+    background-color: {BG_CARD};
+    border: 1px solid {BG_BORDER};
+    border-radius: 4px;
+    padding: 4px 8px;
+    color: {TEXT_PRIMARY};
+    min-width: 160px;
+}}
+QComboBox:focus, QComboBox:on {{
+    border-color: {COLOR_PRIMARY};
+}}
+QComboBox::drop-down {{
+    width: 0px;
+    border: none;
+}}
+QComboBox QAbstractItemView {{
+    background-color: {BG_CARD};
+    border: 1px solid {BG_BORDER};
+    color: {TEXT_PRIMARY};
+    selection-background-color: {COLOR_PRIMARY};
+    selection-color: {BG_DARK};
 }}
 QListWidget {{
     background-color: {BG_MID};
@@ -298,8 +325,22 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self._config = default_config()
+        # 用户偏好：沿用上次的采样参数（首次运行为默认值）
+        self._prefs = UserPrefs()
+        self._config.interval = self._prefs.interval(self._config.interval)
+        self._config.threshold = self._prefs.threshold(self._config.threshold)
+        self._config.log_cooldown = self._prefs.cooldown(self._config.log_cooldown)
         self._monitor_thread = None
         self._alert_logger = AlertLogger(self._config.log_dir)
+
+        # FPS 监控（零注入，基于 PresentMon 外部采集）
+        self._fps_thread = None          # FPSMonitorThread 实例
+        self._fps_target_process = ""    # 用户选择的目标进程 exe 名
+        self._fps_enabled = False        # 是否已启用 FPS 监控（选中了目标进程并点了「监控」）
+        self._last_fps_color = None
+        self._fps_started_at = 0.0       # 本次 FPS 监控启动时间（用于等待超时提示）
+        self._fps_got_any_data = False   # 是否已经采到过有效帧率
+        self._fps_warned = False         # 是否已给出过「长时间无画面」提示（防重复刷）
 
         self._start_time = None
         self._alert_count = 0
@@ -334,6 +375,14 @@ class MainWindow(QMainWindow):
         self._chart_timer.setInterval(2000)
         self._chart_timer.timeout.connect(self._refresh_chart)
 
+        # FPS 监控看门狗：检测「迟迟抓不到画面」并给出排查提示
+        self._fps_watchdog_timer = QTimer(self)
+        self._fps_watchdog_timer.setInterval(3000)
+        self._fps_watchdog_timer.timeout.connect(self._on_fps_watchdog)
+
+        # 目标固定，不再需要切换防抖；保留 pending 变量仅为兼容旧引用
+        self._pending_fps_target = None
+
         self._init_ui()
         self._apply_styles()
         self._update_button_states()
@@ -341,8 +390,12 @@ class MainWindow(QMainWindow):
     def _init_ui(self):
         """构建 UI 布局"""
         self.setWindowTitle("CPU Usage Track")
-        self.setMinimumSize(1200, 700)
+        self.setMinimumSize(1024, 640)
         self.resize(1200, 700)
+        # 恢复上次的窗口大小/位置（超出屏幕时 Qt 会自动约束回来）
+        saved_geo = self._prefs.window_geometry()
+        if saved_geo is not None:
+            self.restoreGeometry(saved_geo)
 
         central = QWidget()
         self.setCentralWidget(central)
@@ -388,10 +441,12 @@ class MainWindow(QMainWindow):
 
         # 数据卡片
         self._cpu_label = self._make_stat_card("CPU", "0.0%")
+        self._fps_label = self._make_stat_card("目标进程 FPS", "未监控")
         self._duration_label = self._make_stat_card("运行时长", "00:00:00")
         self._alert_label = self._make_stat_card("告警次数", "0")
 
         layout.addWidget(self._cpu_label['frame'])
+        layout.addWidget(self._fps_label['frame'])
         layout.addWidget(self._duration_label['frame'])
         layout.addWidget(self._alert_label['frame'])
 
@@ -568,12 +623,17 @@ class MainWindow(QMainWindow):
 
     def _create_control_panel(self) -> QWidget:
         panel = QFrame()
-        panel.setFixedHeight(60)
+        panel.setFixedHeight(104)
         panel.setStyleSheet(
             f"background-color: {BG_MID}; border-radius: 8px;"
         )
-        layout = QHBoxLayout(panel)
-        layout.setContentsMargins(16, 0, 16, 0)
+        outer = QVBoxLayout(panel)
+        outer.setContentsMargins(16, 8, 16, 8)
+        outer.setSpacing(6)
+
+        row1 = QWidget()
+        layout = QHBoxLayout(row1)
+        layout.setContentsMargins(0, 0, 0, 0)
 
         # ── 按钮组（含 hover/pressed 交互效果）──
         def _btn_qss(bg: str, hover: str, pressed: str) -> str:
@@ -654,13 +714,60 @@ class MainWindow(QMainWindow):
 
         layout.addWidget(config_label3)
         layout.addWidget(self._spin_cooldown)
-        layout.addSpacing(12)
+        layout.addStretch()
+
+        outer.addWidget(row1)
+
+        # ── 第二行：帧率监控状态（目标固定，随 CPU 录制自动启停） ──
+        #
+        # 设计变更：不再提供进程选择。目标写死在 config.fps_target，
+        # 点「开始」录制 CPU 时自动开始采集，「停止」时自动结束。
+        row2 = QWidget()
+        fps_layout = QHBoxLayout(row2)
+        fps_layout.setContentsMargins(0, 0, 0, 0)
+
+        fps_label = QLabel("帧率监控:")
+        fps_label.setStyleSheet(f"color: {TEXT_SECONDARY}; font-size: 12px;")
+        fps_layout.addWidget(fps_label)
+
+        # 固定的目标进程名：只读展示，让用户知道在监控谁
+        self._fps_target_label = QLabel(self._config.fps_target)
+        self._fps_target_label.setStyleSheet(
+            f"color: {TEXT_PRIMARY}; font-size: 12px; font-weight: 600;")
+        self._fps_target_label.setToolTip(
+            f"固定监控：{self._config.fps_target}\n"
+            f"点「▶ 开始」录制 CPU 时会自动开始采集帧率，无需单独操作。\n"
+            f"目标尚未启动也没关系，它启动后会自动接上。")
+        fps_layout.addWidget(self._fps_target_label)
+
+        self._fps_status_label = QLabel("未启动")
+        self._fps_status_label.setStyleSheet(f"color: {TEXT_DIM}; font-size: 12px;")
+        # Ignored：空间不足时主动让位，不挤压右侧控件
+        self._fps_status_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)
+        self._fps_status_label.setMinimumWidth(0)
+        self._fps_status_label.setToolTip("帧率采集状态")
+        fps_layout.addWidget(self._fps_status_label, 1)
 
         # ── 曲线开关 ──
-        self._chk_chart = QCheckBox("显示曲线（禁用，拉高内存！）")
+        self._chk_chart = QCheckBox("显示曲线")
+        self._chk_chart.setToolTip(
+            "勾选后延迟加载 pyqtgraph + numpy 绘制实时曲线，\n"
+            "内存会增加约 40–60 MB；取消勾选会销毁图表并释放内存。")
         self._chk_chart.setChecked(False)
         self._chk_chart.stateChanged.connect(self._on_chart_toggle)
-        layout.addWidget(self._chk_chart)
+        fps_layout.addWidget(self._chk_chart)
+
+        # 恢复上次的曲线开关状态（延迟到窗口显示后，避免启动就加载 pyqtgraph）
+        QTimer.singleShot(350, self._restore_chart_pref)
+
+        outer.addWidget(row2)
+
+        # 目标固定，启动时只检查一次工具是否可用
+        if not presentmon_available():
+            self._set_fps_status(
+                "工具缺失",
+                "未找到内置 PresentMon，帧率采集不可用（CPU 监控不受影响）",
+                COLOR_ORANGE)
 
         return panel
 
@@ -693,6 +800,163 @@ class MainWindow(QMainWindow):
             self._btn_save.setEnabled(True)
             self._btn_stop.setEnabled(True)
 
+    # ─── 帧率监控（零注入，基于 PresentMon 外部采集）──────────
+    #
+    # 目标固定为 config.fps_target，界面不提供进程选择：
+    # 点「开始」录制 CPU 时自动开始采集，暂停/停止时同步处理。
+
+    def _set_fps_status(self, short: str, detail: str = "", color: str = None):
+        """设置帧率状态标签
+
+        标签只放极短的状态词（避免挤占第二行宽度），
+        完整原因放进 tooltip，鼠标悬停即可看到。
+        """
+        self._fps_status_label.setText(short)
+        self._fps_status_label.setToolTip(detail or short)
+        self._fps_status_label.setStyleSheet(
+            f"color: {color or TEXT_SECONDARY}; font-size: 12px;")
+
+    def _start_fps_auto(self):
+        """随 CPU 录制自动开始帧率采集（目标固定，全程无交互）
+
+        不做「进程是否存在」的检查，也不弹任何对话框：
+        - 目标已在运行 → 立刻能采到数据
+        - 目标还没启动 → PresentMon 会持续等待（已实测），它起来后自动接上
+        """
+        if self._fps_enabled:
+            return
+
+        process_name = (self._config.fps_target or "").strip()
+        if not process_name:
+            self._set_fps_status(
+                "未配置", "config.fps_target 为空，无法采集帧率", COLOR_ORANGE)
+            return
+        if not process_name.lower().endswith(".exe"):
+            process_name += ".exe"
+
+        if not presentmon_available():
+            self._set_fps_status(
+                "工具缺失", "未找到内置 PresentMon，无法采集帧率", COLOR_ORANGE)
+            return
+
+        self._fps_target_process = process_name
+        self._fps_enabled = True
+        self._fps_started_at = time.time()
+        self._fps_got_any_data = False
+        self._fps_warned = False
+        self._last_fps_color = None
+        self._pending_fps_target = None
+
+        self._fps_label['value'].setText("采集中…")
+        self._fps_label['value'].setStyleSheet(f"color: {TEXT_SECONDARY}; border: none;")
+        self._set_fps_status("采集中…", f"正在对 {process_name} 启动 ETW 帧率采集")
+
+        self._fps_thread = FPSMonitorThread(process_name)
+        self._fps_thread.fps_signal.connect(self._on_fps_data)
+        self._fps_thread.start()
+        self._fps_watchdog_timer.start()
+
+    def _stop_fps_auto(self, paused: bool = False):
+        """随 CPU 暂停/停止收掉帧率采集
+
+        Args:
+            paused: True = 只是中断（状态显示「已暂停」）
+                    False = 彻底停止（状态显示「未启动」）
+        """
+        self._fps_watchdog_timer.stop()
+        if self._fps_thread is not None:
+            try:
+                self._fps_thread.fps_signal.disconnect(self._on_fps_data)
+            except TypeError:
+                pass
+            self._fps_thread.stop()
+            self._fps_thread.wait(3000)
+            self._fps_thread.deleteLater()
+            self._fps_thread = None
+
+        self._fps_enabled = False
+        self._fps_got_any_data = False
+        self._fps_warned = False
+        self._last_fps_color = None
+        self._pending_fps_target = None
+
+        self._fps_label['value'].setText("已暂停" if paused else "未监控")
+        self._fps_label['value'].setStyleSheet(f"color: {TEXT_SECONDARY}; border: none;")
+        if paused:
+            self._set_fps_status("已暂停", "CPU 录制已中断，帧率采集同步暂停")
+        else:
+            self._set_fps_status("未启动", "点「▶ 开始」后会随 CPU 录制自动采集")
+
+    def _on_fps_watchdog(self):
+        """等待超时提示：迟迟抓不到 Present 时给出可操作的排查方向"""
+        if not self._fps_enabled or self._fps_got_any_data:
+            return
+        waited = time.time() - self._fps_started_at
+        if waited >= 15 and not self._fps_warned:
+            self._fps_warned = True
+            # 用窗口状态探测给出确定原因，而不是罗列一堆猜测
+            try:
+                short, detail = diagnose_no_frame(self._fps_target_process)
+            except Exception:
+                short = f"无画面 {int(waited)}s"
+                detail = (f"已等待 {int(waited)} 秒仍未捕获到 "
+                          f"{self._fps_target_process} 的画面呈现。")
+            self._set_fps_status(short, detail, COLOR_ORANGE)
+
+    def _on_fps_data(self, fps: float, status: str):
+        """接收 FPS 数据（主线程 slot）"""
+        if status == 'waiting':
+            self._fps_label['value'].setText("等待画面…")
+            self._fps_label['value'].setStyleSheet(f"color: {TEXT_SECONDARY}; border: none;")
+            self._set_fps_status(
+                "等待画面…",
+                f"已开始采集，正在等待 {self._fps_target_process} 产生第一个画面。\n"
+                f"如果长时间无数据，确认该进程确实在渲染（未最小化、不在加载界面）。")
+            return
+
+        if status == 'error':
+            self._fps_label['value'].setText("采集失败")
+            self._fps_label['value'].setStyleSheet(f"color: {COLOR_RED}; border: none;")
+            self._set_fps_status(
+                "采集失败",
+                f"无法采集 {self._fps_target_process} 的帧率。\n"
+                f"常见原因：进程未运行 / 权限不足 / ETW 会话冲突。\n"
+                f"可尝试以管理员身份运行本工具。",
+                COLOR_RED)
+            self._fps_status_label.setStyleSheet(f"color: {COLOR_RED}; font-size: 12px;")
+            return
+
+        # status == 'ok'
+        self._fps_got_any_data = True
+        self._fps_watchdog_timer.stop()
+        # 颜色必须按「显示出来的值」判断，否则 59.97 会显示成 "60.0" 却染成橙色，
+        # 用户看到的是"60.0 为什么是橙色"。四舍五入后再比较即可对齐。
+        shown = round(fps, 1)
+        self._fps_label['value'].setText(f"{shown:.1f}")
+        if shown < 30:
+            color = COLOR_RED
+        elif shown < 60:
+            color = COLOR_ORANGE
+        else:
+            color = COLOR_GREEN
+        if color != self._last_fps_color:
+            self._last_fps_color = color
+            self._fps_label['value'].setStyleSheet(f"color: {color}; border: none;")
+        self._set_fps_status(
+            "监控中",
+            f"正在监控 {self._fps_target_process}（1 秒窗口平均帧率）")
+
+    def _get_current_fps_snapshot(self) -> dict | None:
+        """供告警日志使用：返回当前 FPS 监控快照，未启用则返回 None"""
+        if not self._fps_enabled or self._fps_thread is None:
+            return None
+        fps, status = self._fps_thread.get_latest()
+        return {
+            'process': self._fps_target_process,
+            'fps': fps,
+            'status': status,
+        }
+
     # ─── 控制操作 ──────────────────────────────────────────
 
     def _on_start(self):
@@ -712,7 +976,8 @@ class MainWindow(QMainWindow):
         self._monitor_thread.update_config(
             self._config.interval,
             self._config.threshold,
-            self._config.log_cooldown
+            self._config.log_cooldown,
+            self._config.alert_consecutive
         )
         self._monitor_thread.cpu_data_signal.connect(self._on_cpu_data)
         self._monitor_thread.alert_signal.connect(self._on_alert)
@@ -722,6 +987,9 @@ class MainWindow(QMainWindow):
         if self._chart_enabled:
             self._chart_timer.start()
         self._update_button_states()
+
+        # 帧率采集跟随录制自动开始（目标固定，无需用户操作）
+        self._start_fps_auto()
 
     def _on_pause_resume(self):
         """中断/恢复"""
@@ -737,6 +1005,7 @@ class MainWindow(QMainWindow):
             self._duration_timer.start()
             if self._chart_enabled:
                 self._chart_timer.start()
+            self._start_fps_auto()      # 恢复录制时一并恢复帧率采集
         else:
             # 暂停：记录暂停开始时间
             self._pause_start = time.time()
@@ -744,6 +1013,7 @@ class MainWindow(QMainWindow):
             self._is_paused = True
             self._duration_timer.stop()
             self._chart_timer.stop()
+            self._stop_fps_auto(paused=True)   # 中断录制时同步暂停帧率采集
         self._update_button_states()
 
     def _on_save(self):
@@ -832,6 +1102,9 @@ class MainWindow(QMainWindow):
         self._pause_start = None
         self._update_button_states()
 
+        # 录制结束，帧率采集一并停止
+        self._stop_fps_auto(paused=False)
+
     # ─── 数据接收 Slots ────────────────────────────────────
 
     def _on_cpu_data(self, timestamp: float, cpu_percent: float):
@@ -897,19 +1170,34 @@ class MainWindow(QMainWindow):
             import os
             os.startfile(filepath)
 
-    def _on_alert(self, cpu_percent: float, processes: list):
-        """接收告警信号（主线程 slot）"""
+    def _on_alert(self, cpu_percent: float, processes: list, meta: dict = None):
+        """接收告警信号（主线程 slot）
+
+        cpu_percent 是「触发这次告警时的采样值」，meta 里带阈值/窗口均值/口径。
+        """
         self._alert_count += 1
         self._alert_label['value'].setText(str(self._alert_count))
         self._alert_label['value'].setStyleSheet(f"color: {COLOR_RED}; border: none;")
 
+        # 若已启用 FPS 监控，一并取当前快照写入日志/列表
+        fps_snapshot = self._get_current_fps_snapshot()
+
         # 生成日志文件
-        filepath = self._alert_logger.write_alert(cpu_percent, processes)
+        filepath = self._alert_logger.write_alert(cpu_percent, processes, fps_snapshot, meta)
         filename = filepath.split('/')[-1].split('\\')[-1]
 
-        # 添加到告警列表
+        # 添加到告警列表（若有 FPS 数据，一并显示）
         now_str = datetime.now().strftime('%H:%M:%S')
-        item_text = f"⚠ [{now_str}] CPU {cpu_percent:.1f}% | {filename}"
+        if fps_snapshot is not None and fps_snapshot['status'] == 'ok':
+            fps_part = f" | {fps_snapshot['process']} FPS {fps_snapshot['fps']:.1f}"
+        elif fps_snapshot is not None:
+            fps_part = f" | {fps_snapshot['process']} FPS 采集中"
+        else:
+            fps_part = ""
+        thr_part = ""
+        if meta and isinstance(meta.get('threshold'), (int, float)):
+            thr_part = f" / 阈值 {meta['threshold']:.0f}%"
+        item_text = f"⚠ [{now_str}] CPU {cpu_percent:.1f}%{thr_part}{fps_part} | {filename}"
         item = QListWidgetItem(item_text)
         item.setForeground(QColor(COLOR_RED))
         item.setData(Qt.UserRole, filepath)
@@ -943,6 +1231,7 @@ class MainWindow(QMainWindow):
             return
 
         self._config.interval = val
+        self._prefs.set_interval(val)   # 记住采样间隔
         # 规范化显示（去掉多余的零，比如 "1.0" → "1.0"，"0.50" → "0.5"）
         self._edit_interval.setText(f"{val}")
 
@@ -951,12 +1240,14 @@ class MainWindow(QMainWindow):
             self._monitor_thread.update_config(
                 self._config.interval,
                 self._config.threshold,
-                self._config.log_cooldown
+                self._config.log_cooldown,
+                self._config.alert_consecutive
             )
 
     def _on_threshold_changed(self):
         """告警阈值变更（SpinBox 触发）"""
         self._config.threshold = self._spin_threshold.value()
+        self._prefs.set_threshold(self._config.threshold)
 
         # 更新阈值线位置（chart 可能不存在）
         if self._threshold_line is not None:
@@ -968,18 +1259,21 @@ class MainWindow(QMainWindow):
             self._monitor_thread.update_config(
                 self._config.interval,
                 self._config.threshold,
-                self._config.log_cooldown
+                self._config.log_cooldown,
+                self._config.alert_consecutive
             )
 
     def _on_cooldown_changed(self):
         """告警间隔变更（SpinBox 触发）"""
         self._config.log_cooldown = float(self._spin_cooldown.value())
+        self._prefs.set_cooldown(self._config.log_cooldown)
         # 如果正在运行，动态更新工作线程配置
         if self._monitor_thread:
             self._monitor_thread.update_config(
                 self._config.interval,
                 self._config.threshold,
-                self._config.log_cooldown
+                self._config.log_cooldown,
+                self._config.alert_consecutive
             )
 
     def _on_threshold_dragging(self):
@@ -1012,12 +1306,22 @@ class MainWindow(QMainWindow):
             self._monitor_thread.update_config(
                 self._config.interval,
                 self._config.threshold,
-                self._config.log_cooldown
+                self._config.log_cooldown,
+                self._config.alert_consecutive
             )
+
+    def _restore_chart_pref(self):
+        """窗口显示后恢复上次的曲线开关状态"""
+        try:
+            if self._prefs.chart_enabled(False) and not self._chk_chart.isChecked():
+                self._chk_chart.setChecked(True)
+        except Exception:
+            pass
 
     def _on_chart_toggle(self, state):
         """曲线显示开关切换 — 勾选=创建 chart，取消=销毁 chart"""
         self._chart_enabled = (state == Qt.Checked)
+        self._prefs.set_chart_enabled(self._chart_enabled)
         if self._chart_enabled:
             # 勾选：创建 chart widget，放入容器
             chart = self._create_chart_widget()
@@ -1032,6 +1336,7 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event):
         """窗口关闭时优雅停止"""
+        self._prefs.set_window_geometry(self.saveGeometry())
         self._chart_timer.stop()
 
         if self._monitor_thread:
@@ -1048,6 +1353,10 @@ class MainWindow(QMainWindow):
             self._monitor_thread.wait(3000)
             self._monitor_thread.deleteLater()
             self._monitor_thread = None
+
+        # 停止帧率采集（会优雅结束 PresentMon 子进程）
+        if self._fps_thread is not None:
+            self._stop_fps_auto(paused=False)
 
         # 销毁 chart（如果存在）
         self._destroy_chart_widget()

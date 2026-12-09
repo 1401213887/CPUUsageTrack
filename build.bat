@@ -47,6 +47,7 @@ pyinstaller ^
     --hidden-import "PyQt5.QtGui" ^
     --hidden-import "PyQt5.sip" ^
     --collect-data "pyqtgraph" ^
+    --add-data "tools\PresentMon-1.10.0-x64.exe;tools" ^
     main.py
 
 if errorlevel 1 (

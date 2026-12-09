@@ -13,8 +13,13 @@ class AppConfig:
     max_data_points: int = 300
     # 日志最小间隔（秒），防刷机制
     log_cooldown: float = 10.0
+    # 连续多少次采样都超阈值才告警（防单点毛刺误报）
+    alert_consecutive: int = 2
     # 日志输出目录
     log_dir: str = "logs"
+    # 帧率监控目标：固定监控这个进程，界面上不提供选择
+    # 需要换目标时改这里（或改 CPUUsageTrack.spec 里的默认值）
+    fps_target: str = "S1Game-Win64-Shipping.exe"
 
 
 def default_config() -> AppConfig:

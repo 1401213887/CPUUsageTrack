@@ -27,13 +27,13 @@ class CPUMonitorThread(QThread):
 
     Signals:
         cpu_data_signal(float, float): (timestamp, cpu_percent)
-        alert_signal(float, list): (cpu_percent, top10_processes)
+        alert_signal(float, list, dict): (触发时 cpu_percent, top10_processes, 判定元信息)
     """
 
     # 常规数据信号：每次采集都发射，只传两个 float
     cpu_data_signal = pyqtSignal(float, float)
-    # 告警信号：仅超阈值时发射，携带进程列表
-    alert_signal = pyqtSignal(float, list)
+    # 告警信号：仅超阈值时发射，携带「触发瞬间的真实 CPU 值」+ 进程列表 + 判定元信息
+    alert_signal = pyqtSignal(float, list, dict)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -41,6 +41,8 @@ class CPUMonitorThread(QThread):
         self._interval = 1.0
         self._threshold = 90.0
         self._log_cooldown = 10.0
+        # 连续多少次采样都超阈值才告警（防单点毛刺误报）
+        self._alert_consecutive = 2
 
         # 线程控制标志
         self._stop_event = threading.Event()
@@ -50,11 +52,13 @@ class CPUMonitorThread(QThread):
         # 上次告警时间（防刷）
         self._last_alert_time = 0.0
 
-    def update_config(self, interval: float, threshold: float, log_cooldown: float = 10.0):
+    def update_config(self, interval: float, threshold: float,
+                      log_cooldown: float = 10.0, alert_consecutive: int = 2):
         """运行时更新配置（从主线程调用，通过信号触发安全）"""
         self._interval = max(0.1, interval)  # 最低 100ms，保证采样窗口有意义
         self._threshold = max(1.0, min(100.0, threshold))
         self._log_cooldown = log_cooldown
+        self._alert_consecutive = max(1, int(alert_consecutive))
 
     def pause(self):
         """暂停采集"""
@@ -99,6 +103,8 @@ class CPUMonitorThread(QThread):
         if not use_pdh:
             psutil.cpu_percent(interval=None)
 
+        over_count = 0  # 连续超阈值采样次数
+
         while not self._stop_event.is_set():
             # 检查暂停状态
             self._pause_event.wait()
@@ -110,30 +116,49 @@ class CPUMonitorThread(QThread):
                 break  # 被中断，退出
 
             # ── 常规路径：只采集总体 CPU，不遍历任何进程 ──
+            metric = 'PDH'
             if use_pdh:
                 cpu_pct = get_cpu_utility()
                 if cpu_pct < 0:
                     # PDH 偶发失败，fallback 到 psutil
+                    metric = 'psutil'
                     cpu_pct = psutil.cpu_percent(interval=None)
             else:
+                metric = 'psutil'
                 cpu_pct = psutil.cpu_percent(interval=None)
 
             now = time.time()
             self.cpu_data_signal.emit(now, cpu_pct)
 
-            # ── 告警路径：仅超阈值+冷却期后，启动独立两次采样 ──
+            # ── 判定路径：连续 N 次超阈值才算真告警（单点毛刺不报） ──
             if cpu_pct >= self._threshold:
-                if (now - self._last_alert_time) >= self._log_cooldown:
-                    self._last_alert_time = now
-                    result = self._collect_top_processes(10, use_pdh)
-                    if result is not None:
-                        alert_cpu, processes = result
-                        self.alert_signal.emit(alert_cpu, processes)
+                over_count += 1
+            else:
+                over_count = 0
+
+            if (over_count >= self._alert_consecutive
+                    and (now - self._last_alert_time) >= self._log_cooldown):
+                self._last_alert_time = now
+                # 关键：把「触发这次告警的值」原样带进采集，报告里写它，
+                # 而不是 1 秒后重新采样的另一个值（那会让报告自相矛盾）
+                result = self._collect_top_processes(
+                    10, use_pdh,
+                    trigger_cpu=cpu_pct,
+                    trigger_ts=now,
+                    metric=metric,
+                    consecutive=over_count,
+                )
+                if result is not None:
+                    self.alert_signal.emit(cpu_pct, result['processes'], result['meta'])
 
     # 不应出现在 Top 列表中的系统伪进程
     _SKIP_NAMES = {'System Idle Process', 'Idle', 'kernel_task'}
 
-    def _collect_top_processes(self, top_n: int = 10, use_pdh: bool = False) -> tuple[float, list] | None:
+    def _collect_top_processes(self, top_n: int = 10, use_pdh: bool = False,
+                               trigger_cpu: float | None = None,
+                               trigger_ts: float | None = None,
+                               metric: str = 'PDH',
+                               consecutive: int = 1) -> dict | None:
         """收集 CPU 占用 Top N 进程（自包含两次采样模式）
 
         不依赖外部预热或校正系数。内部完成：
@@ -146,10 +171,25 @@ class CPUMonitorThread(QThread):
         Args:
             top_n: 返回 Top N 个进程
             use_pdh: 是否使用 PDH Utility 作为总体基准
+            trigger_cpu: 触发本次告警的那个采样值（写入报告的就是它）
+            trigger_ts: 触发告警的时刻
+            metric: 触发判定所用的口径（'PDH' / 'psutil'）
+            consecutive: 触发时已连续超阈值的采样次数
 
         Returns:
-            (total_cpu, list of dict) 或 None（被中断时返回 None）
-            total_cpu 是采样窗口内的真实总体 CPU，与进程列表同一时刻
+            dict: {
+                'processes': list,
+                'meta': {
+                    'trigger_cpu': 触发值（报告主值）,
+                    'window_cpu': 采样窗口均值（进程占比归一用）,
+                    'threshold': 当时阈值,
+                    'metric': 口径,
+                    'consecutive': 连续采样次数,
+                    'trigger_ts': 触发时刻,
+                    'window_seconds': 实际采样窗口长度,
+                }
+            }
+            或 None（被中断时返回 None）
         """
         num_cores = psutil.cpu_count(logical=True) or 1
 
@@ -159,8 +199,10 @@ class CPUMonitorThread(QThread):
             pass
 
         # ── 等待采样窗口（可中断）──
+        window_start = time.time()
         if not self._interruptible_sleep(1.0):
             return None  # 被中断
+        window_seconds = time.time() - window_start
 
         # ── 第二轮：读取真实值 ──
         # 先获取总体值（两种口径）
@@ -213,11 +255,13 @@ class CPUMonitorThread(QThread):
                 continue
 
         # 按比例分配：进程 CPU = (raw_pct / raw_sum) * total_cpu
-        # 这样进程累加值天然 = total_cpu，不存在乘法校正的波动问题
+        # 这里用「触发值」做分母基准，保证报告里 Top N 之和 ≤ 报告的总体值，
+        # 否则「总体 78.77% + Top3 加起来 140%」这种自相矛盾会重现
+        denorm_total = trigger_cpu if trigger_cpu is not None else total_cpu
         procs = []
         for p in raw_procs:
             if raw_sum > 0.01:
-                adjusted_pct = p['raw_pct'] / raw_sum * total_cpu
+                adjusted_pct = p['raw_pct'] / raw_sum * denorm_total
             else:
                 adjusted_pct = p['raw_pct']
             procs.append({
@@ -230,8 +274,18 @@ class CPUMonitorThread(QThread):
         procs.sort(key=lambda x: x['cpu_percent'], reverse=True)
         result = procs[:top_n]
 
+        meta = {
+            'trigger_cpu': round(denorm_total, 2),
+            'window_cpu': round(total_cpu, 2),
+            'threshold': self._threshold,
+            'metric': metric,
+            'consecutive': consecutive,
+            'trigger_ts': trigger_ts,
+            'window_seconds': round(window_seconds, 2),
+        }
+
         # 显式清理临时数据，释放 psutil.Process 内部缓存
         raw_procs.clear()
         procs.clear()
 
-        return total_cpu, result
+        return {'processes': result, 'meta': meta}
